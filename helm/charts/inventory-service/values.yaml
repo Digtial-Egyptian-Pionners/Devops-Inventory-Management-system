@@ -20,6 +20,8 @@ config:
 secret:
   name: inventory-db-secret
   existingSecret: ""
+  dbUser: inventory_user
+  dbPassword: change_me_in_prod
 resources:
   requests:
     cpu: 100m

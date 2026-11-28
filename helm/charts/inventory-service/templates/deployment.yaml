@@ -21,6 +21,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ .Release.Name }}-inventory-config
+            - secretRef:
+                name: {{ default .Values.secret.name .Values.secret.existingSecret }}
           resources:
             requests:
               cpu: {{ .Values.resources.requests.cpu }}
