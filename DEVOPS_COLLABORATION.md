@@ -9,6 +9,7 @@
 | Ahmed Nabil (`@ahmedsiam1`) | Ansible K8s & Bastion setup | `ansible/` | 2026-11-27 | IN PROGRESS |
 | Ali Mohamed / Antigravity | Helm charts, observability (Prometheus/Grafana/Loki/Alloy) & ArgoCD | `helm/`, `ansible/roles/k8s_master/` | 2026-11-28 | COMPLETED (Local Validated) |
 | *Unclaimed* | GitHub Actions CI/CD | `.github/workflows/` | — | PENDING |
+| Mohamed / Antigravity | SonarQube Docker & CI workflow (`cicd/sonarqube`) | `docker-compose.sonarqube.yml`, `sonar-project.properties`, `.github/workflows/sonarqube.yml`, `scripts/run-sonarqube-local.sh` | 2026-11-29 | IN PROGRESS (Ready for local Docker run & push) |
 
 ## 2. Completed Milestones
 | Date | Contributor | Branch | Commit | Scope / What Was Done | Verification Passed |
