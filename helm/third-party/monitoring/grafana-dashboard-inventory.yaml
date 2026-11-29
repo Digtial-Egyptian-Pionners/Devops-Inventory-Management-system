@@ -1,0 +1,118 @@
+# ============================================================================
+# Grafana Dashboard ConfigMap — Inventory Service (Metrics + Logs)
+# ============================================================================
+# Auto-discovered by the Grafana sidecar (label: grafana_dashboard: "1").
+#
+# Apply:
+#   kubectl apply -f helm/third-party/monitoring/grafana-dashboard-inventory.yaml -n monitoring
+# ============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-inventory-service
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: "Apex Inventory"
+data:
+  inventory-service-overview.json: |
+    {
+      "annotations": { "list": [] },
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 1,
+      "id": null,
+      "links": [],
+      "liveNow": false,
+      "panels": [
+        {
+          "title": "HTTP Request Rate",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "expr": "sum(rate(http_server_requests_seconds_count{namespace=~\"inventory.*\"}[5m])) by (namespace, uri, method, status)",
+              "legendFormat": "{{namespace}} {{method}} {{uri}} [{{status}}]"
+            }
+          ],
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 }
+        },
+        {
+          "title": "HTTP Request Latency (p95)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.95, sum(rate(http_server_requests_seconds_bucket{namespace=~\"inventory.*\"}[5m])) by (le, namespace, uri))",
+              "legendFormat": "p95 {{namespace}} {{uri}}"
+            }
+          ],
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 }
+        },
+        {
+          "title": "JVM Heap Memory Used",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "expr": "jvm_memory_used_bytes{namespace=~\"inventory.*\", area=\"heap\"}",
+              "legendFormat": "{{namespace}} {{id}}"
+            }
+          ],
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 }
+        },
+        {
+          "title": "Pod CPU Usage",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=~\"inventory.*\", container=\"inventory-service\"}[5m])) by (namespace, pod)",
+              "legendFormat": "{{namespace}} {{pod}}"
+            }
+          ],
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 }
+        },
+        {
+          "title": "Active DB Connections",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "expr": "hikaricp_connections_active{namespace=~\"inventory.*\"}"
+            }
+          ],
+          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 16 }
+        },
+        {
+          "title": "Pod Restarts",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "expr": "sum(kube_pod_container_status_restarts_total{namespace=~\"inventory.*\", container=\"inventory-service\"})"
+            }
+          ],
+          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 16 }
+        },
+        {
+          "title": "Inventory Service Logs (Loki)",
+          "type": "logs",
+          "datasource": { "type": "loki", "uid": "loki" },
+          "targets": [
+            {
+              "expr": "{namespace=~\"inventory.*\", container=\"inventory-service\"}"
+            }
+          ],
+          "gridPos": { "h": 10, "w": 24, "x": 0, "y": 20 }
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": ["apex-inventory", "spring-boot", "loki"],
+      "templating": { "list": [] },
+      "time": { "from": "now-1h", "to": "now" },
+      "title": "Inventory Service Overview",
+      "uid": "apex-inventory-overview"
+    }

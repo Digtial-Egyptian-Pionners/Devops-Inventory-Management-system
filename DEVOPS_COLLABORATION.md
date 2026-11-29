@@ -7,7 +7,7 @@
 |---|---|---|---|---|
 | Project Owner / Antigravity | Terraform AWS foundation | `terraform/` | 2026-11-27 | COMPLETED |
 | Ahmed Nabil (`@ahmedsiam1`) | Ansible K8s & Bastion setup | `ansible/` | 2026-11-27 | IN PROGRESS |
-| *Unclaimed* | Helm charts & monitoring | `helm/` | — | PENDING |
+| Ali Mohamed / Antigravity | Helm charts, observability (Prometheus/Grafana/Loki/Alloy) & ArgoCD | `helm/`, `ansible/roles/k8s_master/` | 2026-11-28 | COMPLETED (Local Validated) |
 | *Unclaimed* | GitHub Actions CI/CD | `.github/workflows/` | — | PENDING |
 
 ## 2. Completed Milestones

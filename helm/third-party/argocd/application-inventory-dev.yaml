@@ -1,0 +1,32 @@
+# ============================================================================
+# ArgoCD Application — Inventory Service (Development)
+# ============================================================================
+# Apply after ArgoCD is installed:
+#   kubectl apply -f helm/third-party/argocd/application-inventory-dev.yaml
+# ============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: inventory-service-dev
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Digtial-Egyptian-Pionners/Devops-Inventory-Management-system.git
+    targetRevision: main
+    path: helm/charts/inventory-service
+    helm:
+      valueFiles:
+        - values.yaml
+        - ../../environments/development/values.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: inventory-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

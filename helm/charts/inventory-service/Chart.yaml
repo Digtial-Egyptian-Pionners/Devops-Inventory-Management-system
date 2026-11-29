@@ -1,6 +1,17 @@
-﻿apiVersion: v2
+apiVersion: v2
 name: inventory-service
-description: Helm chart for Apex Inventory Spring Boot service
+description: >-
+  Production-grade Helm chart for the Apex Inventory Spring Boot service.
+  Deploys the inventory-service behind NGINX Ingress on a self-managed
+  Kubernetes cluster hosted on AWS EC2 instances.
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "1.0.0"
+keywords:
+  - apex-inventory
+  - spring-boot
+  - inventory
+  - java21
+home: https://github.com/Digtial-Egyptian-Pionners/Devops-Inventory-Management-system
+maintainers:
+  - name: Apex Inventory DevOps Team

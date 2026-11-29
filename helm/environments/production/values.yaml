@@ -1,0 +1,55 @@
+# ============================================================================
+# Apex Inventory Service — Production Overrides
+# ============================================================================
+# Only values that differ from helm/charts/inventory-service/values.yaml.
+#
+# Required before deploying:
+#   - Set image.repository (from `terraform output ecr_repository_url`)
+#   - Set image.tag (pinned Git SHA or semver — never use "latest")
+#   - Set config.dbHost (from `terraform output rds_address`)
+#   - Create the Kubernetes Secret "inventory-db-secret" in the prod namespace
+#     from AWS Secrets Manager (`apex-inventory/prod/rds-credentials`)
+# ============================================================================
+
+replicaCount: 2
+
+image:
+  repository: "PLACEHOLDER_AWS_ACCOUNT_ID.dkr.ecr.eu-west-3.amazonaws.com/apex-inventory-prod-inventory-service"
+  tag: "PLACEHOLDER_IMAGE_TAG"
+
+ingress:
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "15"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+
+config:
+  springProfilesActive: "prod"
+  dbHost: "PLACEHOLDER_RDS_ADDRESS"
+  javaOpts: "-Xms256m -Xmx512m -XX:+UseG1GC"
+
+secret:
+  existingSecret: "inventory-db-secret"
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 384Mi
+  limits:
+    cpu: "1"
+    memory: 768Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+serviceMonitor:
+  enabled: true
+  interval: 15s
+  additionalLabels:
+    release: kube-prometheus-stack
