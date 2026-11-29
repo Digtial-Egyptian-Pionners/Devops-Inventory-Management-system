@@ -1,0 +1,979 @@
+name: Deploy Apex Inventory (Dev)
+
+on:
+  repository_dispatch:
+    types: [application-main-push]
+
+permissions: {}
+
+concurrency:
+  group: apex-inventory-deploy-dev
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-3
+  EXPECTED_APP_REPO: Digtial-Egyptian-Pionners/Restaurant-Inventory-Branches-Management-system
+  EXPECTED_BRANCH: main
+  DEVOPS_REPO: Digtial-Egyptian-Pionners/Devops-Inventory-Management-system
+  HELM_CHART_PATH: helm/charts/inventory-service
+  HELM_DEV_VALUES_PATH: helm/environments/development/values.yaml
+  ARGOCD_NAMESPACE: argocd
+  ARGOCD_APP_NAME: inventory-service-dev
+  K8S_NAMESPACE: inventory-dev
+
+jobs:
+  validate-event:
+    name: Stage A0 - Validate Dispatch Payload
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      repository: ${{ steps.validate.outputs.repository }}
+      branch: ${{ steps.validate.outputs.branch }}
+      commit_sha: ${{ steps.validate.outputs.commit_sha }}
+      short_sha: ${{ steps.validate.outputs.short_sha }}
+      commit_message: ${{ steps.validate.outputs.commit_message }}
+      run_url: ${{ steps.validate.outputs.run_url }}
+    steps:
+      - name: Validate repository_dispatch payload
+        id: validate
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          PAYLOAD_REPO: ${{ github.event.client_payload.repository }}
+          PAYLOAD_BRANCH: ${{ github.event.client_payload.branch }}
+          PAYLOAD_SHA: ${{ github.event.client_payload.commit_sha }}
+          PAYLOAD_MESSAGE: ${{ github.event.client_payload.commit_message }}
+          PAYLOAD_RUN_URL: ${{ github.event.client_payload.run_url }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_ACTION" != "application-main-push" ]]; then
+            echo "::error::Invalid repository_dispatch type '$EVENT_ACTION'. Expected 'application-main-push'."
+            exit 1
+          fi
+
+          if [[ -z "$PAYLOAD_REPO" || -z "$PAYLOAD_BRANCH" || -z "$PAYLOAD_SHA" || -z "$PAYLOAD_MESSAGE" || -z "$PAYLOAD_RUN_URL" ]]; then
+            echo "::error::Missing required client_payload fields (repository, branch, commit_sha, commit_message, run_url)."
+            exit 1
+          fi
+
+          if [[ "$PAYLOAD_REPO" != "$EXPECTED_APP_REPO" ]]; then
+            echo "::error::Rejected source repository '$PAYLOAD_REPO'. Expected '$EXPECTED_APP_REPO'."
+            exit 1
+          fi
+
+          if [[ "$PAYLOAD_BRANCH" != "$EXPECTED_BRANCH" ]]; then
+            echo "::error::Rejected source branch '$PAYLOAD_BRANCH'. Only '$EXPECTED_BRANCH' is permitted."
+            exit 1
+          fi
+
+          if [[ ! "$PAYLOAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid commit_sha '$PAYLOAD_SHA'. Expected a 40-character lowercase Git SHA."
+            exit 1
+          fi
+
+          EXPECTED_RUN_PREFIX="https://github.com/${EXPECTED_APP_REPO}/actions/runs/"
+          if [[ "$PAYLOAD_RUN_URL" != "${EXPECTED_RUN_PREFIX}"* ]]; then
+            echo "::error::Invalid run_url '$PAYLOAD_RUN_URL'. Expected prefix '${EXPECTED_RUN_PREFIX}'."
+            exit 1
+          fi
+
+          SHORT_SHA="${PAYLOAD_SHA:0:12}"
+          SINGLE_LINE_MSG="$(printf '%s' "$PAYLOAD_MESSAGE" | tr '\r\n' '  ' | head -c 200)"
+
+          {
+            echo "repository=$PAYLOAD_REPO"
+            echo "branch=$PAYLOAD_BRANCH"
+            echo "commit_sha=$PAYLOAD_SHA"
+            echo "short_sha=$SHORT_SHA"
+            echo "commit_message=$SINGLE_LINE_MSG"
+            echo "run_url=$PAYLOAD_RUN_URL"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Validated dispatch for ${PAYLOAD_REPO}@${PAYLOAD_BRANCH} (${PAYLOAD_SHA})."
+
+  build-and-test:
+    name: Stage A & B - Checkout, Build & Test
+    needs: validate-event
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout DevOps repository
+        uses: actions/checkout@v4
+        with:
+          path: devops
+          ref: main
+
+      - name: Checkout Application repository at exact commit SHA
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.validate-event.outputs.repository }}
+          ref: ${{ needs.validate-event.outputs.commit_sha }}
+          fetch-depth: 0
+          path: app-repo
+          token: ${{ secrets.APP_REPO_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Verify commit SHA belongs to Application main branch
+        env:
+          COMMIT_SHA: ${{ needs.validate-event.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          cd app-repo
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$COMMIT_SHA" origin/main; then
+            echo "::error::Commit $COMMIT_SHA is not reachable from origin/main. Rejecting build."
+            exit 1
+          fi
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [[ "$ACTUAL_SHA" != "$COMMIT_SHA" ]]; then
+            echo "::error::Checked out SHA ($ACTUAL_SHA) does not match dispatched SHA ($COMMIT_SHA)."
+            exit 1
+          fi
+          echo "Verified exact commit SHA on main: $ACTUAL_SHA"
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: app-repo/pom.xml
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: app-repo/frontend/package-lock.json
+
+      - name: Build and test Maven modules (Inventory + Notification + DB Integration)
+        run: |
+          set -euo pipefail
+          cd app-repo
+          chmod +x mvnw
+          ./mvnw -B -ntp clean package
+
+          INVENTORY_JAR="services/inventory-service/target/inventory-service-0.1.0-SNAPSHOT.jar"
+          NOTIFICATION_JAR="services/notification-service/target/notification-service-0.1.0-SNAPSHOT.jar"
+
+          if [[ ! -s "$INVENTORY_JAR" ]]; then
+            echo "::error::Expected executable JAR missing: $INVENTORY_JAR"
+            exit 1
+          fi
+          if [[ ! -s "$NOTIFICATION_JAR" ]]; then
+            echo "::error::Expected shaded Notification JAR missing: $NOTIFICATION_JAR"
+            exit 1
+          fi
+          jar tf "$INVENTORY_JAR" | grep -q "BOOT-INF/classes/com/apex/inventory/InventoryManagementApplication.class"
+
+      - name: Build and validate Notification bridge classes and Lambda ZIP package
+        run: |
+          set -euo pipefail
+          cd app-repo
+          NOTIFICATION_JAR="services/notification-service/target/notification-service-0.1.0-SNAPSHOT.jar"
+          BRIDGE_SRC="docker/notification-bridge/NotificationBridgeServer.java"
+          BRIDGE_OUT="services/notification-service/target/bridge-classes"
+
+          # Generate required bridge classes matching services/notification-service/Dockerfile
+          mkdir -p "$BRIDGE_OUT"
+          javac -cp "$NOTIFICATION_JAR" -d "$BRIDGE_OUT" "$BRIDGE_SRC"
+          test -s "${BRIDGE_OUT}/NotificationBridgeServer.class"
+
+          # Build AWS Lambda Java 21 deployment ZIP (shaded uber-jar placed in lib/)
+          rm -rf build-artifacts
+          mkdir -p build-artifacts/lambda/lib
+          cp "$NOTIFICATION_JAR" build-artifacts/lambda/lib/
+          (
+            cd build-artifacts/lambda
+            zip -q -r ../notification-lambda.zip lib/
+          )
+
+          LAMBDA_ZIP="build-artifacts/notification-lambda.zip"
+          unzip -t "$LAMBDA_ZIP" >/dev/null
+          unzip -l "$LAMBDA_ZIP" | grep -q "lib/notification-service-0.1.0-SNAPSHOT.jar"
+
+          # Validate required Lambda handlers and Flyway migrations inside the shaded JAR
+          jar tf "$NOTIFICATION_JAR" | grep -q "com/apex/inventory/notification/handler/NotificationApiHandler.class"
+          jar tf "$NOTIFICATION_JAR" | grep -q "com/apex/inventory/notification/handler/StockAlertEventHandler.class"
+          jar tf "$NOTIFICATION_JAR" | grep -q "db/migration/notification/V1__create_notification_schema.sql"
+
+          ZIP_SIZE_BYTES=$(stat -c%s "$LAMBDA_ZIP")
+          echo "Notification Lambda ZIP validated: ${ZIP_SIZE_BYTES} bytes"
+          if (( ZIP_SIZE_BYTES == 0 || ZIP_SIZE_BYTES > 52428800 )); then
+            echo "::error::Lambda ZIP size (${ZIP_SIZE_BYTES} bytes) is invalid or exceeds 50 MB direct upload limit."
+            exit 1
+          fi
+
+      - name: Install, test, and build Frontend production bundle
+        run: |
+          set -euo pipefail
+          cd app-repo/frontend
+          npm ci
+          npm test -- --run
+          npm run build
+          test -s dist/index.html
+
+      - name: Upload Inventory executable JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: inventory-service-jar
+          path: app-repo/services/inventory-service/target/inventory-service-0.1.0-SNAPSHOT.jar
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload Notification Lambda ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: notification-lambda-zip
+          path: app-repo/build-artifacts/notification-lambda.zip
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload Frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: app-repo/frontend/dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy-aws:
+    name: Stage C-F - AWS Auth, ECR, Lambda & Frontend Deploy
+    needs: [validate-event, build-and-test]
+    runs-on: ubuntu-latest
+    environment: development
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      ecr_repository_url: ${{ steps.targets.outputs.ecr_repository_url }}
+      image_tag: ${{ needs.validate-event.outputs.commit_sha }}
+      ecr_image_uri: ${{ steps.docker.outputs.ecr_image_uri }}
+      ecr_push_result: ${{ steps.docker.outputs.ecr_push_result }}
+      lambda_function_name: ${{ steps.targets.outputs.lambda_function_name }}
+      lambda_deploy_result: ${{ steps.lambda.outputs.lambda_deploy_result }}
+      lambda_code_sha256: ${{ steps.lambda.outputs.lambda_code_sha256 }}
+      s3_bucket: ${{ steps.targets.outputs.s3_bucket }}
+      cloudfront_distribution_id: ${{ steps.targets.outputs.cloudfront_distribution_id }}
+      cloudfront_domain: ${{ steps.targets.outputs.cloudfront_domain }}
+      cloudfront_invalidation_id: ${{ steps.frontend.outputs.invalidation_id }}
+      frontend_deploy_result: ${{ steps.frontend.outputs.frontend_deploy_result }}
+      api_gateway_endpoint: ${{ steps.targets.outputs.api_gateway_endpoint }}
+      bastion_public_ip: ${{ steps.targets.outputs.bastion_public_ip }}
+    steps:
+      - name: Checkout DevOps repository
+        uses: actions/checkout@v4
+        with:
+          path: devops
+          ref: main
+
+      - name: Checkout Application repository Dockerfile & Inventory context
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.validate-event.outputs.repository }}
+          ref: ${{ needs.validate-event.outputs.commit_sha }}
+          path: app-repo
+          token: ${{ secrets.APP_REPO_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Validate AWS OIDC role configuration
+        env:
+          OIDC_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OIDC_ROLE_ARN" ]]; then
+            echo "::error::Missing AWS_DEPLOY_ROLE_ARN secret or variable for GitHub OIDC authentication."
+            exit 1
+          fi
+
+      - name: Stage C - Authenticate to AWS via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: apex-deploy-${{ needs.validate-event.outputs.short_sha }}
+
+      - name: Verify AWS STS identity
+        run: aws sts get-caller-identity --output json
+
+      - name: Set up Terraform for reading infrastructure outputs
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.11.4"
+          terraform_wrapper: false
+
+      - name: Resolve deployment targets from Terraform outputs or environment variables
+        id: targets
+        env:
+          VAR_ECR_REPO: ${{ vars.ECR_REPOSITORY_URL }}
+          VAR_LAMBDA_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+          VAR_S3_BUCKET: ${{ vars.S3_FRONTEND_BUCKET_NAME }}
+          VAR_CF_DIST_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+          VAR_CF_DOMAIN: ${{ vars.CLOUDFRONT_DOMAIN_NAME }}
+          VAR_APIGW_ENDPOINT: ${{ vars.API_GATEWAY_ENDPOINT }}
+          VAR_BASTION_IP: ${{ vars.BASTION_PUBLIC_IP }}
+        run: |
+          set -euo pipefail
+
+          ECR_REPO=""
+          LAMBDA_NAME=""
+          S3_BUCKET=""
+          CF_DIST_ID=""
+          CF_DOMAIN=""
+          APIGW_ENDPOINT=""
+          BASTION_IP=""
+
+          # Prefer actual Terraform outputs whenever remote S3 backend is configured
+          if grep -rqE '^\s*backend\s+"s3"' devops/terraform/*.tf 2>/dev/null; then
+            echo "Remote Terraform S3 backend detected. Reading Terraform outputs..."
+            (
+              cd devops/terraform
+              terraform init -input=false >/dev/null
+              terraform output -json > /tmp/tf_outputs.json
+            )
+            ECR_REPO=$(jq -r '.ecr_repository_url.value // empty' /tmp/tf_outputs.json)
+            LAMBDA_NAME=$(jq -r '.lambda_function_name.value // empty' /tmp/tf_outputs.json)
+            S3_BUCKET=$(jq -r '.s3_frontend_bucket_name.value // empty' /tmp/tf_outputs.json)
+            CF_DIST_ID=$(jq -r '.cloudfront_distribution_id.value // empty' /tmp/tf_outputs.json)
+            CF_DOMAIN=$(jq -r '.cloudfront_domain_name.value // empty' /tmp/tf_outputs.json)
+            APIGW_ENDPOINT=$(jq -r '.api_gateway_endpoint.value // empty' /tmp/tf_outputs.json)
+            BASTION_IP=$(jq -r '.bastion_public_ip.value // empty' /tmp/tf_outputs.json)
+          else
+            echo "::notice::No active remote Terraform backend in devops/terraform/*.tf. Using GitHub Environment variables and AWS resource discovery."
+          fi
+
+          # Apply explicit GitHub Environment variable overrides/fallbacks
+          ECR_REPO="${ECR_REPO:-$VAR_ECR_REPO}"
+          LAMBDA_NAME="${LAMBDA_NAME:-$VAR_LAMBDA_NAME}"
+          S3_BUCKET="${S3_BUCKET:-$VAR_S3_BUCKET}"
+          CF_DIST_ID="${CF_DIST_ID:-$VAR_CF_DIST_ID}"
+          CF_DOMAIN="${CF_DOMAIN:-$VAR_CF_DOMAIN}"
+          APIGW_ENDPOINT="${APIGW_ENDPOINT:-$VAR_APIGW_ENDPOINT}"
+          BASTION_IP="${BASTION_IP:-$VAR_BASTION_IP}"
+
+          # Discover missing targets from AWS using Terraform naming conventions
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          ECR_REPO="${ECR_REPO:-$(aws ecr describe-repositories --repository-names apex-inventory-dev-inventory-service --query 'repositories[0].repositoryUri' --output text 2>/dev/null || true)}"
+          LAMBDA_NAME="${LAMBDA_NAME:-apex-inventory-dev-notification-handler}"
+          S3_BUCKET="${S3_BUCKET:-apex-inventory-dev-frontend-${ACCOUNT_ID}}"
+
+          if [[ -z "$CF_DIST_ID" ]]; then
+            CF_DIST_ID=$(aws cloudfront list-distributions --query "DistributionList.Items[?Origins.Items[?Id=='s3-frontend' && contains(DomainName, '${S3_BUCKET}')]].Id | [0]" --output text 2>/dev/null || true)
+            if [[ "$CF_DIST_ID" == "None" ]]; then CF_DIST_ID=""; fi
+          fi
+          if [[ -z "$CF_DOMAIN" && -n "$CF_DIST_ID" ]]; then
+            CF_DOMAIN=$(aws cloudfront get-distribution --id "$CF_DIST_ID" --query 'Distribution.DomainName' --output text 2>/dev/null || true)
+          fi
+          if [[ -z "$APIGW_ENDPOINT" ]]; then
+            APIGW_ENDPOINT=$(aws apigatewayv2 get-apis --query "Items[?Name=='apex-inventory-dev-notification-api'].ApiEndpoint | [0]" --output text 2>/dev/null || true)
+            if [[ "$APIGW_ENDPOINT" == "None" ]]; then APIGW_ENDPOINT=""; fi
+          fi
+          if [[ -z "$BASTION_IP" ]]; then
+            BASTION_IP=$(aws ec2 describe-instances \
+              --filters "Name=tag:Name,Values=apex-inventory-dev-bastion" "Name=instance-state-name,Values=running" \
+              --query 'Reservations[0].Instances[0].PublicIpAddress' --output text 2>/dev/null || true)
+            if [[ "$BASTION_IP" == "None" ]]; then BASTION_IP=""; fi
+          fi
+
+          for required_var in ECR_REPO LAMBDA_NAME S3_BUCKET CF_DIST_ID CF_DOMAIN; do
+            if [[ -z "${!required_var}" ]]; then
+              echo "::error::Failed to resolve required deployment target: ${required_var}."
+              exit 1
+            fi
+          done
+
+          {
+            echo "ecr_repository_url=${ECR_REPO}"
+            echo "lambda_function_name=${LAMBDA_NAME}"
+            echo "s3_bucket=${S3_BUCKET}"
+            echo "cloudfront_distribution_id=${CF_DIST_ID}"
+            echo "cloudfront_domain=${CF_DOMAIN}"
+            echo "api_gateway_endpoint=${APIGW_ENDPOINT}"
+            echo "bastion_public_ip=${BASTION_IP}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved targets: ECR=${ECR_REPO}, Lambda=${LAMBDA_NAME}, S3=${S3_BUCKET}, CF=${CF_DIST_ID} (${CF_DOMAIN})"
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Stage D - Build and push Inventory Docker image (commit SHA tag only)
+        id: docker
+        env:
+          ECR_REPO_URL: ${{ steps.targets.outputs.ecr_repository_url }}
+          COMMIT_SHA: ${{ needs.validate-event.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$COMMIT_SHA" == "latest" || ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Refusing non-immutable image tag '$COMMIT_SHA'."
+            exit 1
+          fi
+
+          mkdir -p app-repo/services/inventory-service/target
+          cp artifacts/inventory-service-jar/inventory-service-0.1.0-SNAPSHOT.jar \
+            app-repo/services/inventory-service/target/inventory-service-0.1.0-SNAPSHOT.jar
+
+          IMAGE_URI="${ECR_REPO_URL}:${COMMIT_SHA}"
+          docker build \
+            -f app-repo/services/inventory-service/Dockerfile \
+            -t "$IMAGE_URI" \
+            app-repo
+
+          docker push "$IMAGE_URI"
+
+          REPO_NAME="${ECR_REPO_URL##*/}"
+          aws ecr describe-images \
+            --repository-name "$REPO_NAME" \
+            --image-ids imageTag="$COMMIT_SHA" \
+            --query 'imageDetails[0].{Digest:imageDigest,Tags:imageTags,PushedAt:imagePushedAt}' \
+            --output json
+
+          {
+            echo "ecr_image_uri=${IMAGE_URI}"
+            echo "ecr_push_result=SUCCESS (${IMAGE_URI})"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Stage E - Update Notification Lambda function code (preserve infra and env)
+        id: lambda
+        env:
+          LAMBDA_NAME: ${{ steps.targets.outputs.lambda_function_name }}
+        run: |
+          set -euo pipefail
+
+          LAMBDA_ZIP="artifacts/notification-lambda-zip/notification-lambda.zip"
+          test -s "$LAMBDA_ZIP"
+
+          # Capture existing Role, VPC, and Env keys to verify nothing outside code changes
+          BEFORE_CFG=$(aws lambda get-function-configuration --function-name "$LAMBDA_NAME" --output json)
+          BEFORE_ROLE=$(echo "$BEFORE_CFG" | jq -r '.Role')
+          BEFORE_VPC=$(echo "$BEFORE_CFG" | jq -c '.VpcConfig | {SubnetIds, SecurityGroupIds}')
+          BEFORE_ENV_KEYS=$(echo "$BEFORE_CFG" | jq -c '.Environment.Variables | keys | sort')
+
+          # Update ONLY code; never call update-function-configuration
+          aws lambda update-function-code \
+            --function-name "$LAMBDA_NAME" \
+            --zip-file "fileb://${LAMBDA_ZIP}" \
+            --output json >/tmp/lambda_update.json
+
+          aws lambda wait function-updated-v2 --function-name "$LAMBDA_NAME"
+
+          AFTER_CFG=$(aws lambda get-function-configuration --function-name "$LAMBDA_NAME" --output json)
+          LAST_STATUS=$(echo "$AFTER_CFG" | jq -r '.LastUpdateStatus')
+          STATE=$(echo "$AFTER_CFG" | jq -r '.State')
+          CODE_SHA=$(echo "$AFTER_CFG" | jq -r '.CodeSha256')
+          AFTER_ROLE=$(echo "$AFTER_CFG" | jq -r '.Role')
+          AFTER_VPC=$(echo "$AFTER_CFG" | jq -c '.VpcConfig | {SubnetIds, SecurityGroupIds}')
+          AFTER_ENV_KEYS=$(echo "$AFTER_CFG" | jq -c '.Environment.Variables | keys | sort')
+
+          if [[ "$LAST_STATUS" != "Successful" || "$STATE" != "Active" ]]; then
+            echo "::error::Lambda update failed: State=$STATE LastUpdateStatus=$LAST_STATUS"
+            exit 1
+          fi
+          if [[ "$BEFORE_ROLE" != "$AFTER_ROLE" || "$BEFORE_VPC" != "$AFTER_VPC" || "$BEFORE_ENV_KEYS" != "$AFTER_ENV_KEYS" ]]; then
+            echo "::error::Lambda Role, VPC, or environment configuration changed unexpectedly."
+            exit 1
+          fi
+
+          {
+            echo "lambda_code_sha256=${CODE_SHA}"
+            echo "lambda_deploy_result=SUCCESS (${LAMBDA_NAME}, State=${STATE}, LastUpdateStatus=${LAST_STATUS})"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Stage F - Upload Frontend build to private S3 and invalidate CloudFront
+        id: frontend
+        env:
+          S3_BUCKET: ${{ steps.targets.outputs.s3_bucket }}
+          CF_DIST_ID: ${{ steps.targets.outputs.cloudfront_distribution_id }}
+        run: |
+          set -euo pipefail
+
+          # Verify private bucket security posture (OAC + PublicAccessBlock) before upload
+          PAB=$(aws s3api get-public-access-block --bucket "$S3_BUCKET" --query 'PublicAccessBlockConfiguration' --output json)
+          if [[ "$(echo "$PAB" | jq -r '.BlockPublicAcls and .IgnorePublicAcls and .BlockPublicPolicy and .RestrictPublicBuckets')" != "true" ]]; then
+            echo "::error::S3 bucket '$S3_BUCKET' PublicAccessBlock is not fully enabled. Aborting upload."
+            exit 1
+          fi
+
+          # Sync versioned static assets with immutable caching; keep index.html no-cache
+          aws s3 sync artifacts/frontend-dist/ "s3://${S3_BUCKET}/" \
+            --delete \
+            --exclude "index.html" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          aws s3 cp artifacts/frontend-dist/index.html "s3://${S3_BUCKET}/index.html" \
+            --cache-control "no-cache, no-store, must-revalidate" \
+            --content-type "text/html"
+
+          # Re-verify PublicAccessBlock remains intact after upload
+          PAB_AFTER=$(aws s3api get-public-access-block --bucket "$S3_BUCKET" --query 'PublicAccessBlockConfiguration' --output json)
+          if [[ "$(echo "$PAB_AFTER" | jq -r '.BlockPublicAcls and .IgnorePublicAcls and .BlockPublicPolicy and .RestrictPublicBuckets')" != "true" ]]; then
+            echo "::error::S3 bucket '$S3_BUCKET' PublicAccessBlock changed unexpectedly."
+            exit 1
+          fi
+
+          INVALIDATION_ID=$(aws cloudfront create-invalidation \
+            --distribution-id "$CF_DIST_ID" \
+            --paths "/*" \
+            --query 'Invalidation.Id' \
+            --output text)
+
+          echo "Waiting for CloudFront invalidation ${INVALIDATION_ID} on ${CF_DIST_ID}..."
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$CF_DIST_ID" \
+            --id "$INVALIDATION_ID"
+
+          {
+            echo "invalidation_id=${INVALIDATION_ID}"
+            echo "frontend_deploy_result=SUCCESS (S3=${S3_BUCKET}, CF=${CF_DIST_ID}, Invalidation=${INVALIDATION_ID})"
+          } >> "$GITHUB_OUTPUT"
+
+  gitops-helm-argocd:
+    name: Stage G - GitOps Helm Update & ArgoCD Sync
+    needs: [validate-event, deploy-aws]
+    runs-on: ubuntu-latest
+    environment: development
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    outputs:
+      gitops_pr_url: ${{ steps.gitops_pr.outputs.pr_url }}
+      gitops_pr_number: ${{ steps.gitops_pr.outputs.pr_number }}
+      argocd_sync_result: ${{ steps.argocd_sync.outputs.argocd_sync_result }}
+      k8s_rollout_result: ${{ steps.argocd_sync.outputs.k8s_rollout_result }}
+      active_k8s_image: ${{ steps.argocd_sync.outputs.active_k8s_image }}
+    steps:
+      - name: Checkout DevOps repository (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ secrets.GITOPS_PR_TOKEN || github.token }}
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v3.16.4"
+
+      - name: Update Development Helm values image tag to commit SHA
+        env:
+          COMMIT_SHA: ${{ needs.validate-event.outputs.commit_sha }}
+          ECR_REPO_URL: ${{ needs.deploy-aws.outputs.ecr_repository_url }}
+        run: |
+          set -euo pipefail
+
+          python3 - "$HELM_DEV_VALUES_PATH" "$COMMIT_SHA" "$ECR_REPO_URL" <<'PYEOF'
+          import re
+          import sys
+
+          path, sha, ecr_repo = sys.argv[1:4]
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          new_text, count = re.subn(
+              r'(?m)^(\s*tag:\s*)"[^"]*"',
+              rf'\1"{sha}"',
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit(f"Failed to update image.tag in {path}")
+
+          new_text, repo_count = re.subn(
+              r'(?m)^(\s*repository:\s*)"[^"]*"',
+              rf'\1"{ecr_repo}"',
+              new_text,
+              count=1,
+          )
+          if repo_count != 1:
+              raise SystemExit(f"Failed to verify image.repository in {path}")
+
+          with open(path, "w", encoding="utf-8", newline="\n") as f:
+              f.write(new_text)
+          PYEOF
+
+          git diff -- "$HELM_DEV_VALUES_PATH"
+
+      - name: Validate Helm chart lint and rendered image tag
+        env:
+          EXPECTED_IMAGE: ${{ needs.deploy-aws.outputs.ecr_image_uri }}
+        run: |
+          set -euo pipefail
+          helm lint "$HELM_CHART_PATH"
+          helm lint "$HELM_CHART_PATH" -f "$HELM_DEV_VALUES_PATH"
+          helm template "$ARGOCD_APP_NAME" "$HELM_CHART_PATH" \
+            --namespace "$K8S_NAMESPACE" \
+            -f "$HELM_DEV_VALUES_PATH" > /tmp/rendered-manifest.yaml
+          grep -q "image: \"${EXPECTED_IMAGE}\"" /tmp/rendered-manifest.yaml
+
+      - name: Create GitOps Pull Request (respecting branch protection)
+        id: gitops_pr
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_PR_TOKEN || github.token }}
+          COMMIT_SHA: ${{ needs.validate-event.outputs.commit_sha }}
+          SHORT_SHA: ${{ needs.validate-event.outputs.short_sha }}
+          IMAGE_URI: ${{ needs.deploy-aws.outputs.ecr_image_uri }}
+          APP_RUN_URL: ${{ needs.validate-event.outputs.run_url }}
+        run: |
+          set -euo pipefail
+
+          PR_BRANCH="gitops/deploy-dev-${SHORT_SHA}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git diff --quiet -- "$HELM_DEV_VALUES_PATH"; then
+            echo "Helm development values already set to ${COMMIT_SHA}. Checking main..."
+            echo "pr_url=N/A (main already at ${COMMIT_SHA})" >> "$GITHUB_OUTPUT"
+            echo "pr_number=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git checkout -b "$PR_BRANCH"
+          git add "$HELM_DEV_VALUES_PATH"
+          git commit -m "chore(gitops): bump dev inventory-service image tag to ${SHORT_SHA}"
+          git push -u origin "$PR_BRANCH" --force-with-lease
+
+          EXISTING_PR=$(gh pr list --head "$PR_BRANCH" --base main --state open --json number,url --jq '.[0] // empty')
+          if [[ -n "$EXISTING_PR" ]]; then
+            PR_NUMBER=$(echo "$EXISTING_PR" | jq -r '.number')
+            PR_URL=$(echo "$EXISTING_PR" | jq -r '.url')
+          else
+            PR_URL=$(gh pr create \
+              --base main \
+              --head "$PR_BRANCH" \
+              --title "chore(gitops): deploy inventory-service ${SHORT_SHA} to development" \
+              --body "$(cat <<EOF
+          Automated GitOps image tag bump triggered by \`${EXPECTED_APP_REPO}@main\`.
+
+          - **Application Commit SHA:** \`${COMMIT_SHA}\`
+          - **ECR Image:** \`${IMAGE_URI}\`
+          - **Application Run:** ${APP_RUN_URL}
+          - **ArgoCD Target:** \`${ARGOCD_APP_NAME}\` (\`${K8S_NAMESPACE}\`)
+
+          > **Manual Approval Note:** If branch protection requires human approval on \`main\`, review and merge this PR so ArgoCD can synchronize the new image tag.
+          EOF
+          )")
+            PR_NUMBER=$(gh pr view "$PR_URL" --json number --jq '.number')
+          fi
+
+          {
+            echo "pr_url=${PR_URL}"
+            echo "pr_number=${PR_NUMBER}"
+          } >> "$GITHUB_OUTPUT"
+          echo "GitOps PR ready: ${PR_URL}"
+
+      - name: Wait for GitOps PR merge to main
+        id: wait_pr
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_PR_TOKEN || github.token }}
+          PR_NUMBER: ${{ steps.gitops_pr.outputs.pr_number }}
+          WAIT_SECONDS: ${{ vars.GITOPS_PR_WAIT_SECONDS || '900' }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$PR_NUMBER" == "none" || -z "$PR_NUMBER" ]]; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            echo "merge_sha=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          DEADLINE=$(( $(date +%s) + WAIT_SECONDS ))
+          while true; do
+            PR_INFO=$(gh pr view "$PR_NUMBER" --json state,mergedAt,mergeCommit)
+            PR_STATE=$(echo "$PR_INFO" | jq -r '.state')
+            MERGED_AT=$(echo "$PR_INFO" | jq -r '.mergedAt // empty')
+
+            if [[ "$PR_STATE" == "MERGED" && -n "$MERGED_AT" ]]; then
+              MERGE_SHA=$(echo "$PR_INFO" | jq -r '.mergeCommit.oid')
+              echo "merged=true" >> "$GITHUB_OUTPUT"
+              echo "merge_sha=${MERGE_SHA}" >> "$GITHUB_OUTPUT"
+              echo "GitOps PR #${PR_NUMBER} merged at ${MERGED_AT} (${MERGE_SHA})."
+              exit 0
+            fi
+
+            if [[ "$PR_STATE" == "CLOSED" ]]; then
+              echo "merged=false" >> "$GITHUB_OUTPUT"
+              echo "::error::GitOps PR #${PR_NUMBER} was closed without merging."
+              exit 1
+            fi
+
+            if (( $(date +%s) >= DEADLINE )); then
+              echo "merged=false" >> "$GITHUB_OUTPUT"
+              echo "::error::Timed out waiting for manual approval & merge of GitOps PR #${PR_NUMBER} (${{ steps.gitops_pr.outputs.pr_url }})."
+              exit 1
+            fi
+
+            echo "Waiting for GitOps PR #${PR_NUMBER} approval/merge (${{ steps.gitops_pr.outputs.pr_url }})..."
+            sleep 15
+          done
+
+      - name: Authenticate to AWS via OIDC (for ECR secret refresh if needed)
+        if: steps.wait_pr.outputs.merged == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: apex-argocd-${{ needs.validate-event.outputs.short_sha }}
+
+      - name: Stage G - Trigger ArgoCD sync and verify Kubernetes rollout via Bastion
+        id: argocd_sync
+        if: steps.wait_pr.outputs.merged == 'true'
+        env:
+          BASTION_IP: ${{ needs.deploy-aws.outputs.bastion_public_ip }}
+          BASTION_KEY: ${{ secrets.BASTION_SSH_KEY }}
+          ECR_REPO_URL: ${{ needs.deploy-aws.outputs.ecr_repository_url }}
+          COMMIT_SHA: ${{ needs.validate-event.outputs.commit_sha }}
+          IMAGE_URI: ${{ needs.deploy-aws.outputs.ecr_image_uri }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$BASTION_IP" || -z "$BASTION_KEY" ]]; then
+            echo "::error::BASTION_PUBLIC_IP or BASTION_SSH_KEY is missing. Cannot reach private K8s cluster for ArgoCD sync verification."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$BASTION_KEY" > ~/.ssh/bastion_key.pem
+          chmod 600 ~/.ssh/bastion_key.pem
+
+          ECR_REGISTRY="${ECR_REPO_URL%%/*}"
+          ECR_PASSWORD=$(aws ecr get-login-password --region "$AWS_REGION")
+          echo "::add-mask::${ECR_PASSWORD}"
+
+          # Refresh ecr-pull-secret on cluster only if it is already used in the namespace
+          # and trigger ArgoCD hard refresh + poll Synced/Healthy + kubectl rollout status.
+          ssh -i ~/.ssh/bastion_key.pem \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 \
+            "ubuntu@${BASTION_IP}" \
+            bash -s -- "$ARGOCD_NAMESPACE" "$ARGOCD_APP_NAME" "$K8S_NAMESPACE" "$IMAGE_URI" "$ECR_REGISTRY" "$ECR_PASSWORD" <<'REMOTE_EOF'
+          set -euo pipefail
+          ARGOCD_NS="$1"
+          APP_NAME="$2"
+          TARGET_NS="$3"
+          EXPECTED_IMAGE="$4"
+          ECR_REGISTRY="$5"
+          ECR_PASS="$6"
+
+          if kubectl -n "$TARGET_NS" get secret ecr-pull-secret >/dev/null 2>&1; then
+            kubectl -n "$TARGET_NS" create secret docker-registry ecr-pull-secret \
+              --docker-server="$ECR_REGISTRY" \
+              --docker-username=AWS \
+              --docker-password="$ECR_PASS" \
+              --dry-run=client -o yaml | kubectl apply -f -
+          fi
+
+          kubectl -n "$ARGOCD_NS" get application "$APP_NAME" >/dev/null
+          kubectl -n "$ARGOCD_NS" annotate application "$APP_NAME" \
+            argocd.argoproj.io/refresh=hard --overwrite
+
+          DEADLINE=$(( $(date +%s) + 360 ))
+          while true; do
+            APP_JSON=$(kubectl -n "$ARGOCD_NS" get application "$APP_NAME" -o json)
+            SYNC_STATUS=$(echo "$APP_JSON" | jq -r '.status.sync.status // "Unknown"')
+            HEALTH_STATUS=$(echo "$APP_JSON" | jq -r '.status.health.status // "Unknown"')
+            IMAGES=$(echo "$APP_JSON" | jq -r '(.status.summary.images // []) | join(",")')
+
+            echo "ArgoCD status: sync=${SYNC_STATUS}, health=${HEALTH_STATUS}, images=${IMAGES}"
+
+            if [[ "$SYNC_STATUS" == "Synced" && "$HEALTH_STATUS" == "Healthy" && "$IMAGES" == *"$EXPECTED_IMAGE"* ]]; then
+              break
+            fi
+
+            if (( $(date +%s) >= DEADLINE )); then
+              echo "ERROR: ArgoCD did not reach Synced/Healthy with image ${EXPECTED_IMAGE}." >&2
+              exit 1
+            fi
+            sleep 10
+          done
+
+          DEPLOY_NAME=$(kubectl -n "$TARGET_NS" get deployment \
+            -l app.kubernetes.io/name=inventory-service \
+            -o jsonpath='{.items[0].metadata.name}')
+          if [[ -z "$DEPLOY_NAME" ]]; then
+            echo "ERROR: No inventory-service Deployment found in namespace ${TARGET_NS}." >&2
+            exit 1
+          fi
+
+          kubectl -n "$TARGET_NS" rollout status "deployment/${DEPLOY_NAME}" --timeout=300s
+
+          ACTIVE_IMAGES=$(kubectl -n "$TARGET_NS" get deployment "$DEPLOY_NAME" \
+            -o jsonpath='{.spec.template.spec.containers[0].image}')
+          if [[ "$ACTIVE_IMAGES" != "$EXPECTED_IMAGE" ]]; then
+            echo "ERROR: Deployment image '${ACTIVE_IMAGES}' != '${EXPECTED_IMAGE}'." >&2
+            exit 1
+          fi
+
+          echo "ROLLOUT_VERIFIED=${DEPLOY_NAME}:${ACTIVE_IMAGES}"
+          REMOTE_EOF
+
+          rm -f ~/.ssh/bastion_key.pem
+
+          {
+            echo "argocd_sync_result=Synced & Healthy (${ARGOCD_APP_NAME})"
+            echo "k8s_rollout_result=SUCCESS (${K8S_NAMESPACE})"
+            echo "active_k8s_image=${IMAGE_URI}"
+          } >> "$GITHUB_OUTPUT"
+
+  health-checks-and-summary:
+    name: Stage H & I - Health Checks & Summary
+    needs: [validate-event, deploy-aws, gitops-helm-argocd]
+    if: always()
+    runs-on: ubuntu-latest
+    environment: development
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Stage H - Verify live endpoints and Lambda status
+        id: checks
+        if: needs.validate-event.result == 'success' && needs.deploy-aws.result == 'success'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: apex-health-${{ needs.validate-event.outputs.short_sha }}
+
+      - name: Run live health checks
+        id: run_checks
+        if: needs.validate-event.result == 'success' && needs.deploy-aws.result == 'success'
+        env:
+          CF_DOMAIN: ${{ needs.deploy-aws.outputs.cloudfront_domain }}
+          APIGW_ENDPOINT: ${{ needs.deploy-aws.outputs.api_gateway_endpoint }}
+          LAMBDA_NAME: ${{ needs.deploy-aws.outputs.lambda_function_name }}
+          GITOPS_RESULT: ${{ needs.gitops-helm-argocd.result }}
+          ARGOCD_SYNC: ${{ needs.gitops-helm-argocd.outputs.argocd_sync_result }}
+          K8S_ROLLOUT: ${{ needs.gitops-helm-argocd.outputs.k8s_rollout_result }}
+        run: |
+          set -euo pipefail
+          FAILURES=0
+
+          # 1. Frontend SPA check (HTTP 200 + Apex Inventory HTML)
+          FE_CODE=$(curl -sS -o /tmp/fe.html -w "%{http_code}" "https://${CF_DOMAIN}/")
+          if [[ "$FE_CODE" == "200" ]] && grep -q "Apex Inventory" /tmp/fe.html; then
+            FE_STATUS="PASS (HTTP 200)"
+          else
+            FE_STATUS="FAIL (HTTP ${FE_CODE})"
+            FAILURES=$((FAILURES + 1))
+          fi
+
+          # 2. Inventory API via CloudFront -> ALB -> NGINX Ingress -> Spring Boot
+          # Ingress rewrites /api/v1(/|$)(.*) -> /$2, exposing /.well-known/openid-configuration
+          OIDC_CODE=$(curl -sS -o /tmp/oidc.json -w "%{http_code}" "https://${CF_DOMAIN}/api/v1/.well-known/openid-configuration")
+          BRANCHES_CODE=$(curl -sS -o /dev/null -w "%{http_code}" "https://${CF_DOMAIN}/api/v1/branches")
+          if [[ "$OIDC_CODE" == "200" ]] && grep -q "jwks_uri" /tmp/oidc.json && [[ "$BRANCHES_CODE" == "401" ]]; then
+            INV_STATUS="PASS (OIDC=200, /branches=401)"
+          else
+            INV_STATUS="FAIL (OIDC=${OIDC_CODE}, /branches=${BRANCHES_CODE})"
+            FAILURES=$((FAILURES + 1))
+          fi
+
+          # 3. Notification API via CloudFront -> API Gateway -> Notification Lambda
+          NOTIF_CODE=$(curl -sS -o /tmp/notif.json -w "%{http_code}" "https://${CF_DOMAIN}/api/notifications")
+          if [[ "$NOTIF_CODE" == "401" ]] && grep -qi "Unauthorized" /tmp/notif.json; then
+            NOTIF_STATUS="PASS (CloudFront->APIGW->Lambda=401 Unauthorized)"
+          else
+            NOTIF_STATUS="FAIL (HTTP ${NOTIF_CODE})"
+            FAILURES=$((FAILURES + 1))
+          fi
+
+          if [[ -n "$APIGW_ENDPOINT" ]]; then
+            APIGW_CODE=$(curl -sS -o /dev/null -w "%{http_code}" "${APIGW_ENDPOINT}/api/notifications")
+            if [[ "$APIGW_CODE" != "401" ]]; then
+              NOTIF_STATUS="FAIL (CF=${NOTIF_CODE}, APIGW=${APIGW_CODE})"
+              FAILURES=$((FAILURES + 1))
+            fi
+          fi
+
+          # 4. Lambda update status
+          LAMBDA_JSON=$(aws lambda get-function --function-name "$LAMBDA_NAME" --query 'Configuration.{State:State,LastUpdateStatus:LastUpdateStatus}' --output json)
+          LAMBDA_STATE=$(echo "$LAMBDA_JSON" | jq -r '.State')
+          LAMBDA_LAST=$(echo "$LAMBDA_JSON" | jq -r '.LastUpdateStatus')
+          if [[ "$LAMBDA_STATE" == "Active" && "$LAMBDA_LAST" == "Successful" ]]; then
+            LAMBDA_HEALTH="PASS (${LAMBDA_STATE}/${LAMBDA_LAST})"
+          else
+            LAMBDA_HEALTH="FAIL (${LAMBDA_STATE}/${LAMBDA_LAST})"
+            FAILURES=$((FAILURES + 1))
+          fi
+
+          # 5 & 6. ArgoCD + Kubernetes rollout status
+          if [[ "$GITOPS_RESULT" == "success" ]]; then
+            ARGOCD_HEALTH="PASS (${ARGOCD_SYNC})"
+            K8S_HEALTH="PASS (${K8S_ROLLOUT})"
+          else
+            ARGOCD_HEALTH="FAIL (${GITOPS_RESULT} - check GitOps PR approval)"
+            K8S_HEALTH="FAIL (${GITOPS_RESULT})"
+            FAILURES=$((FAILURES + 1))
+          fi
+
+          {
+            echo "frontend_health=${FE_STATUS}"
+            echo "inventory_health=${INV_STATUS}"
+            echo "notification_health=${NOTIF_STATUS}"
+            echo "lambda_health=${LAMBDA_HEALTH}"
+            echo "argocd_health=${ARGOCD_HEALTH}"
+            echo "k8s_health=${K8S_HEALTH}"
+            echo "failures=${FAILURES}"
+          } >> "$GITHUB_OUTPUT"
+
+          if (( FAILURES > 0 )); then
+            echo "::error::${FAILURES} health check(s) failed."
+          fi
+
+      - name: Stage I - Generate Deployment Summary
+        if: always()
+        env:
+          COMMIT_SHA: ${{ needs.validate-event.outputs.commit_sha || github.event.client_payload.commit_sha || 'N/A' }}
+          RUN_URL: ${{ needs.validate-event.outputs.run_url || github.event.client_payload.run_url || 'N/A' }}
+          IMAGE_TAG: ${{ needs.deploy-aws.outputs.image_tag || 'N/A' }}
+          ECR_RESULT: ${{ needs.deploy-aws.outputs.ecr_push_result || needs.deploy-aws.result }}
+          LAMBDA_RESULT: ${{ needs.deploy-aws.outputs.lambda_deploy_result || needs.deploy-aws.result }}
+          FRONTEND_RESULT: ${{ needs.deploy-aws.outputs.frontend_deploy_result || needs.deploy-aws.result }}
+          PR_URL: ${{ needs.gitops-helm-argocd.outputs.gitops_pr_url || 'N/A' }}
+          ARGOCD_RESULT: ${{ needs.gitops-helm-argocd.outputs.argocd_sync_result || needs.gitops-helm-argocd.result }}
+          K8S_RESULT: ${{ needs.gitops-helm-argocd.outputs.k8s_rollout_result || needs.gitops-helm-argocd.result }}
+          FE_HEALTH: ${{ steps.run_checks.outputs.frontend_health || 'NOT_RUN' }}
+          INV_HEALTH: ${{ steps.run_checks.outputs.inventory_health || 'NOT_RUN' }}
+          NOTIF_HEALTH: ${{ steps.run_checks.outputs.notification_health || 'NOT_RUN' }}
+          LAMBDA_HEALTH: ${{ steps.run_checks.outputs.lambda_health || 'NOT_RUN' }}
+          ARGOCD_HEALTH: ${{ steps.run_checks.outputs.argocd_health || 'NOT_RUN' }}
+          K8S_HEALTH: ${{ steps.run_checks.outputs.k8s_health || 'NOT_RUN' }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Apex Inventory — Deployment Summary (Development)
+
+          | Component / Stage | Result |
+          |---|---|
+          | **Source Commit SHA** | \`${COMMIT_SHA}\` ([App Run](${RUN_URL})) |
+          | **Docker Image Tag** | \`${IMAGE_TAG}\` |
+          | **ECR Push** | ${ECR_RESULT} |
+          | **Notification Lambda** | ${LAMBDA_RESULT} |
+          | **Frontend (S3 + CloudFront)** | ${FRONTEND_RESULT} |
+          | **GitOps Pull Request** | ${PR_URL} |
+          | **ArgoCD Synchronization** | ${ARGOCD_RESULT} |
+          | **Kubernetes Rollout** | ${K8S_RESULT} |
+
+          ### Health Checks
+
+          | Endpoint / Target | Status |
+          |---|---|
+          | **Frontend Endpoint** | ${FE_HEALTH} |
+          | **Inventory API** | ${INV_HEALTH} |
+          | **Notification API** | ${NOTIF_HEALTH} |
+          | **Lambda Update Status** | ${LAMBDA_HEALTH} |
+          | **ArgoCD Sync** | ${ARGOCD_HEALTH} |
+          | **Kubernetes Rollout** | ${K8S_HEALTH} |
+          EOF
+
+      - name: Fail job if deployment or health checks failed
+        if: needs.validate-event.result != 'success' || needs.build-and-test.result != 'success' || needs.deploy-aws.result != 'success' || needs.gitops-helm-argocd.result != 'success' || (steps.run_checks.outputs.failures != '' && steps.run_checks.outputs.failures != '0')
+        run: exit 1

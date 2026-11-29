@@ -1,0 +1,512 @@
+name: Destroy Apex Inventory (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      destroy_scope:
+        description: "Target scope to destroy"
+        required: true
+        type: choice
+        options:
+          - kubernetes-application
+          - full-infrastructure
+      confirmation:
+        description: "Confirmation phrase: 'DESTROY K8S APPLICATION' for kubernetes-application, or 'DESTROY APEX INVENTORY DEV' for full-infrastructure"
+        required: true
+        type: string
+      k8s_namespace:
+        description: "Kubernetes namespace for kubernetes-application scope (must be inventory-dev)"
+        required: false
+        type: string
+        default: inventory-dev
+      helm_release_name:
+        description: "Helm release name for kubernetes-application scope (inventory-service or inventory-service-dev)"
+        required: false
+        type: string
+        default: inventory-service
+      terraform_workspace:
+        description: "Expected Terraform workspace for full-infrastructure scope"
+        required: false
+        type: string
+        default: default
+
+permissions: {}
+
+concurrency:
+  group: apex-inventory-destroy-${{ inputs.destroy_scope }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-3
+
+jobs:
+  destroy-kubernetes-application:
+    name: Scope A - Destroy Kubernetes Application
+    if: ${{ inputs.destroy_scope == 'kubernetes-application' }}
+    runs-on: ubuntu-latest
+    environment: development-k8s-destroy
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Validate Scope A confirmation, namespace, and Helm release allowlists
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          K8S_NS: ${{ inputs.k8s_namespace }}
+          HELM_RELEASE: ${{ inputs.helm_release_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$CONFIRMATION" != "DESTROY K8S APPLICATION" ]]; then
+            echo "::error::Invalid confirmation for kubernetes-application scope. Expected exact phrase: 'DESTROY K8S APPLICATION'."
+            exit 1
+          fi
+
+          if [[ "$K8S_NS" != "inventory-dev" ]]; then
+            echo "::error::Blocked! Namespace '${K8S_NS}' is not permitted. Only 'inventory-dev' may be targeted (protected namespaces: kube-system, argocd, monitoring, ingress-nginx, default)."
+            exit 1
+          fi
+
+          if [[ "$HELM_RELEASE" != "inventory-service" && "$HELM_RELEASE" != "inventory-service-dev" ]]; then
+            echo "::error::Blocked! Helm release '${HELM_RELEASE}' is not permitted. Allowed values: 'inventory-service' or 'inventory-service-dev'."
+            exit 1
+          fi
+
+          echo "Scope A validated: namespace=${K8S_NS}, release=${HELM_RELEASE}"
+
+      - name: Checkout DevOps repository
+        uses: actions/checkout@v4
+
+      - name: Validate AWS OIDC role configuration
+        env:
+          OIDC_ROLE_ARN: ${{ secrets.AWS_DESTROY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DESTROY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OIDC_ROLE_ARN" ]]; then
+            echo "::error::Missing AWS_DESTROY_ROLE_ARN or AWS_DEPLOY_ROLE_ARN for GitHub OIDC authentication."
+            exit 1
+          fi
+
+      - name: Authenticate to AWS via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DESTROY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DESTROY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: apex-destroy-k8s-${{ github.run_id }}
+
+      - name: Set up Terraform (read-only output lookup if remote backend exists)
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.11.4"
+          terraform_wrapper: false
+
+      - name: Resolve Bastion host IP
+        id: bastion
+        env:
+          VAR_BASTION_IP: ${{ vars.BASTION_PUBLIC_IP }}
+        run: |
+          set -euo pipefail
+          BASTION_IP=""
+
+          if grep -rqE '^\s*backend\s+"s3"' terraform/*.tf 2>/dev/null; then
+            (
+              cd terraform
+              terraform init -input=false >/dev/null
+              terraform output -raw bastion_public_ip > /tmp/bastion_ip.txt || true
+            )
+            BASTION_IP="$(cat /tmp/bastion_ip.txt 2>/dev/null || true)"
+          fi
+
+          BASTION_IP="${BASTION_IP:-$VAR_BASTION_IP}"
+          if [[ -z "$BASTION_IP" ]]; then
+            BASTION_IP=$(aws ec2 describe-instances \
+              --filters "Name=tag:Name,Values=apex-inventory-dev-bastion" "Name=instance-state-name,Values=running" \
+              --query 'Reservations[0].Instances[0].PublicIpAddress' --output text 2>/dev/null || true)
+            if [[ "$BASTION_IP" == "None" ]]; then BASTION_IP=""; fi
+          fi
+
+          if [[ -z "$BASTION_IP" ]]; then
+            echo "::error::Could not resolve Bastion public IP."
+            exit 1
+          fi
+          echo "bastion_public_ip=${BASTION_IP}" >> "$GITHUB_OUTPUT"
+
+      - name: Inspect targets, uninstall Helm release, and verify removal via Bastion
+        env:
+          BASTION_IP: ${{ steps.bastion.outputs.bastion_public_ip }}
+          BASTION_KEY: ${{ secrets.BASTION_SSH_KEY }}
+          K8S_NS: ${{ inputs.k8s_namespace }}
+          HELM_RELEASE: ${{ inputs.helm_release_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$BASTION_KEY" ]]; then
+            echo "::error::Missing BASTION_SSH_KEY secret to connect to Bastion host."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$BASTION_KEY" > ~/.ssh/bastion_key.pem
+          chmod 600 ~/.ssh/bastion_key.pem
+
+          ssh -i ~/.ssh/bastion_key.pem \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 \
+            "ubuntu@${BASTION_IP}" \
+            bash -s -- "$K8S_NS" "$HELM_RELEASE" <<'REMOTE_EOF'
+          set -euo pipefail
+          NS="$1"
+          RELEASE="$2"
+
+          echo "=== Targeted resources in namespace: ${NS} ==="
+          kubectl -n "$NS" get all,ingress,configmap,secret,hpa,servicemonitor || true
+
+          echo "=== Helm releases in namespace: ${NS} ==="
+          helm list -n "$NS"
+
+          # Pause ArgoCD auto-sync on inventory-service-dev (never delete ArgoCD itself)
+          if kubectl -n argocd get application inventory-service-dev >/dev/null 2>&1; then
+            echo "Disabling automated syncPolicy on argocd/inventory-service-dev so ArgoCD does not recreate uninstalled resources..."
+            kubectl -n argocd patch application inventory-service-dev --type=merge \
+              -p '{"spec":{"syncPolicy":{"automated":null}}}'
+          fi
+
+          # Execute Helm uninstall if a Helm release exists
+          UNINSTALLED_HELM="false"
+          for candidate in "$RELEASE" "inventory-service" "inventory-service-dev"; do
+            if helm status "$candidate" -n "$NS" >/dev/null 2>&1; then
+              echo "Executing helm uninstall ${candidate} -n ${NS}..."
+              helm uninstall "$candidate" -n "$NS" --wait
+              UNINSTALLED_HELM="true"
+            fi
+          done
+
+          # Clean up any ArgoCD-applied inventory-service resources if managed without Helm release secret
+          echo "Removing any remaining app.kubernetes.io/name=inventory-service resources in ${NS}..."
+          kubectl -n "$NS" delete deployment,service,ingress,configmap,secret,hpa,servicemonitor \
+            -l app.kubernetes.io/name=inventory-service \
+            --ignore-not-found \
+            --wait=true
+
+          # Verify release & resource removal
+          if helm list -n "$NS" -q | grep -Eq "^(${RELEASE}|inventory-service|inventory-service-dev)$"; then
+            echo "ERROR: Helm release still present in namespace ${NS}!" >&2
+            exit 1
+          fi
+
+          REMAINING=$(kubectl -n "$NS" get deploy,svc,ingress,pod,hpa -l app.kubernetes.io/name=inventory-service --no-headers 2>/dev/null || true)
+          if [[ -n "$REMAINING" ]]; then
+            echo "ERROR: Application resources still remain in ${NS}:" >&2
+            echo "$REMAINING" >&2
+            exit 1
+          fi
+
+          # Verify protected infrastructure/platform namespaces remain untouched
+          echo "=== Verifying protected platform namespaces remain intact ==="
+          kubectl -n argocd get pods --no-headers
+          kubectl -n monitoring get pods --no-headers
+
+          echo "SUCCESS: Removed inventory-service (helm_uninstalled=${UNINSTALLED_HELM}) from ${NS}."
+          REMOTE_EOF
+
+          rm -f ~/.ssh/bastion_key.pem
+
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Scope A Destroy Summary — Kubernetes Application
+
+          - **Namespace:** \`${K8S_NS}\`
+          - **Helm Release Target:** \`${HELM_RELEASE}\`
+          - **Result:** Removed \`inventory-service\` Helm release and application-managed resources.
+          - **Preserved:** EC2 instances, RDS PostgreSQL, VPC, ALB, ArgoCD, Monitoring (Prometheus/Grafana/Loki/Alloy), and Terraform state.
+          EOF
+
+  plan-infrastructure-destroy:
+    name: Scope B1 - Verify Remote State & Plan Infrastructure Destroy
+    if: ${{ inputs.destroy_scope == 'full-infrastructure' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      state_bucket: ${{ steps.verify_backend.outputs.state_bucket }}
+      state_key: ${{ steps.verify_backend.outputs.state_key }}
+      state_region: ${{ steps.verify_backend.outputs.state_region }}
+      workspace: ${{ steps.verify_backend.outputs.workspace }}
+    steps:
+      - name: Validate Scope B exact confirmation phrase
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          WORKSPACE: ${{ inputs.terraform_workspace }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$CONFIRMATION" != "DESTROY APEX INVENTORY DEV" ]]; then
+            echo "::error::Invalid confirmation for full-infrastructure destroy. Exact phrase required: 'DESTROY APEX INVENTORY DEV'."
+            exit 1
+          fi
+
+          if [[ ! "$WORKSPACE" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "::error::Invalid terraform_workspace '${WORKSPACE}'."
+            exit 1
+          fi
+
+      - name: Checkout DevOps repository
+        uses: actions/checkout@v4
+
+      - name: Verify active Terraform remote S3 backend & state locking configuration
+        id: verify_backend
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYEOF'
+          import glob
+          import os
+          import re
+          import sys
+
+          tf_files = sorted(glob.glob("terraform/*.tf"))
+          backend_block = None
+          backend_file = None
+
+          for path in tf_files:
+              with open(path, "r", encoding="utf-8") as f:
+                  content = f.read()
+              # Strip line comments (# and //) before checking for an active backend "s3" block
+              uncommented = "\n".join(
+                  line for line in content.splitlines()
+                  if not re.match(r"^\s*(#|//)", line)
+              )
+              m = re.search(r'backend\s+"s3"\s*\{([^}]*)\}', uncommented, re.DOTALL)
+              if m:
+                  backend_block = m.group(1)
+                  backend_file = path
+                  break
+
+          if not backend_block:
+              print(
+                  "::error::BLOCKED: No active Terraform remote S3 backend found in terraform/*.tf "
+                  "(only terraform/backend.tf.example exists). Full infrastructure destroy is blocked "
+                  "to prevent operating on an unverified local state file. Configure terraform/backend.tf "
+                  "with S3 remote state, versioning, encryption, and locking (use_lockfile = true or "
+                  "dynamodb_table), then migrate state via 'terraform init -migrate-state' before retrying.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          def extract_attr(name):
+              m = re.search(rf'(?m)^\s*{name}\s*=\s*"([^"]+)"', backend_block)
+              return m.group(1) if m else ""
+
+          bucket = extract_attr("bucket")
+          key = extract_attr("key")
+          region = extract_attr("region")
+          dynamodb_table = extract_attr("dynamodb_table")
+          use_lockfile = bool(re.search(r'(?m)^\s*use_lockfile\s*=\s*true\b', backend_block))
+
+          if not bucket or not key or not region:
+              print(
+                  f"::error::BLOCKED: Incomplete S3 backend in {backend_file}. "
+                  "Required attributes: bucket, key, region.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if not use_lockfile and not dynamodb_table:
+              print(
+                  f"::error::BLOCKED: State locking is not configured in {backend_file}. "
+                  "Set 'use_lockfile = true' (Terraform >= 1.10) or 'dynamodb_table = \"...\"' before destroying.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"state_bucket={bucket}\n")
+              out.write(f"state_key={key}\n")
+              out.write(f"state_region={region}\n")
+              out.write(f"dynamodb_table={dynamodb_table}\n")
+              out.write(f"use_lockfile={str(use_lockfile).lower()}\n")
+
+          print(f"Verified S3 backend in {backend_file}: s3://{bucket}/{key} (region={region}, use_lockfile={use_lockfile}, dynamodb_table={dynamodb_table or 'none'})")
+          PYEOF
+
+      - name: Validate AWS OIDC role configuration
+        env:
+          OIDC_ROLE_ARN: ${{ secrets.AWS_DESTROY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DESTROY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OIDC_ROLE_ARN" ]]; then
+            echo "::error::Missing AWS_DESTROY_ROLE_ARN or AWS_DEPLOY_ROLE_ARN for GitHub OIDC authentication."
+            exit 1
+          fi
+
+      - name: Authenticate to AWS via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DESTROY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DESTROY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: apex-destroy-plan-${{ github.run_id }}
+
+      - name: Verify remote state bucket, versioning, state object, and lock table in AWS
+        env:
+          STATE_BUCKET: ${{ steps.verify_backend.outputs.state_bucket }}
+          STATE_KEY: ${{ steps.verify_backend.outputs.state_key }}
+          STATE_REGION: ${{ steps.verify_backend.outputs.state_region }}
+          LOCK_TABLE: ${{ steps.verify_backend.outputs.dynamodb_table }}
+        run: |
+          set -euo pipefail
+
+          aws s3api head-bucket --bucket "$STATE_BUCKET" --region "$STATE_REGION"
+          VERSIONING=$(aws s3api get-bucket-versioning --bucket "$STATE_BUCKET" --region "$STATE_REGION" --query 'Status' --output text)
+          if [[ "$VERSIONING" != "Enabled" ]]; then
+            echo "::error::BLOCKED: S3 state bucket '${STATE_BUCKET}' versioning is '${VERSIONING}' (expected 'Enabled')."
+            exit 1
+          fi
+
+          aws s3api head-object --bucket "$STATE_BUCKET" --key "$STATE_KEY" --region "$STATE_REGION"
+
+          if [[ -n "$LOCK_TABLE" ]]; then
+            TABLE_STATUS=$(aws dynamodb describe-table --table-name "$LOCK_TABLE" --region "$STATE_REGION" --query 'Table.TableStatus' --output text)
+            if [[ "$TABLE_STATUS" != "ACTIVE" ]]; then
+              echo "::error::BLOCKED: DynamoDB lock table '${LOCK_TABLE}' status is '${TABLE_STATUS}'."
+              exit 1
+            fi
+          fi
+          echo "Verified remote state storage and locking in AWS."
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.11.4"
+          terraform_wrapper: false
+
+      - name: Initialize Terraform, verify workspace, and generate destroy plan
+        id: tf_plan
+        env:
+          EXPECTED_WORKSPACE: ${{ inputs.terraform_workspace }}
+        run: |
+          set -euo pipefail
+          cd terraform
+
+          terraform init -input=false
+
+          CURRENT_WS=$(terraform workspace show)
+          if [[ "$CURRENT_WS" != "$EXPECTED_WORKSPACE" ]]; then
+            echo "::error::BLOCKED: Active Terraform workspace '${CURRENT_WS}' does not match expected '${EXPECTED_WORKSPACE}'."
+            exit 1
+          fi
+
+          terraform plan -destroy -input=false -no-color -out=destroy.tfplan
+          terraform show -no-color destroy.tfplan > destroy-plan.txt
+
+          # Guard: never allow state storage resources in destroy plan
+          if grep -qE 'aws_s3_bucket\..*terraform.*state|aws_dynamodb_table\..*lock' destroy-plan.txt; then
+            echo "::error::BLOCKED: Destroy plan appears to reference Terraform state/lock resources!"
+            exit 1
+          fi
+
+          echo "=== Resources scheduled for destruction ==="
+          grep -E '^\s*#\s+.*will be destroyed' destroy-plan.txt || true
+
+          DESTROY_LIST=$(grep -E '^\s*#\s+.*will be destroyed' destroy-plan.txt | sed 's/^\s*#\s*/- /' || true)
+          PLAN_SUMMARY=$(grep -E '^Plan:' destroy-plan.txt || echo "Plan summary unavailable")
+
+          {
+            echo "## Scope B Destroy Plan Preview (Awaiting Protected Environment Approval)"
+            echo ""
+            echo "- **Terraform Backend:** \`s3://${{ steps.verify_backend.outputs.state_bucket }}/${{ steps.verify_backend.outputs.state_key }}\`"
+            echo "- **Workspace:** \`${CURRENT_WS}\`"
+            echo "- **Plan Summary:** \`${PLAN_SUMMARY}\`"
+            echo ""
+            echo "### Resources Scheduled for Deletion"
+            echo ""
+            echo "${DESTROY_LIST:-No resources scheduled for deletion.}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "workspace=${CURRENT_WS}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload reviewed destroy plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-destroy-plan
+          path: |
+            terraform/destroy.tfplan
+            terraform/destroy-plan.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  execute-infrastructure-destroy:
+    name: Scope B2 - Execute Reviewed Infrastructure Destroy
+    needs: plan-infrastructure-destroy
+    if: ${{ inputs.destroy_scope == 'full-infrastructure' && needs.plan-infrastructure-destroy.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: development-infra-destroy
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Re-validate exact confirmation phrase
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRMATION" != "DESTROY APEX INVENTORY DEV" ]]; then
+            echo "::error::Confirmation mismatch. Expected 'DESTROY APEX INVENTORY DEV'."
+            exit 1
+          fi
+
+      - name: Checkout DevOps repository
+        uses: actions/checkout@v4
+
+      - name: Download reviewed destroy plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-destroy-plan
+          path: terraform
+
+      - name: Authenticate to AWS via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DESTROY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DESTROY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: apex-destroy-apply-${{ github.run_id }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.11.4"
+          terraform_wrapper: false
+
+      - name: Execute reviewed Terraform destroy plan
+        env:
+          EXPECTED_WORKSPACE: ${{ needs.plan-infrastructure-destroy.outputs.workspace }}
+          STATE_BUCKET: ${{ needs.plan-infrastructure-destroy.outputs.state_bucket }}
+          STATE_KEY: ${{ needs.plan-infrastructure-destroy.outputs.state_key }}
+          STATE_REGION: ${{ needs.plan-infrastructure-destroy.outputs.state_region }}
+        run: |
+          set -euo pipefail
+          cd terraform
+
+          test -s destroy.tfplan
+          terraform init -input=false
+
+          CURRENT_WS=$(terraform workspace show)
+          if [[ "$CURRENT_WS" != "$EXPECTED_WORKSPACE" ]]; then
+            echo "::error::Workspace mismatch: '${CURRENT_WS}' != '${EXPECTED_WORKSPACE}'."
+            exit 1
+          fi
+
+          terraform apply -input=false -auto-approve destroy.tfplan
+
+          # Verify Terraform state bucket and key remain preserved after destroy
+          aws s3api head-bucket --bucket "$STATE_BUCKET" --region "$STATE_REGION"
+          aws s3api head-object --bucket "$STATE_BUCKET" --key "$STATE_KEY" --region "$STATE_REGION"
+
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Scope B Destroy Summary — Full Infrastructure
+
+          - **Workspace:** \`${CURRENT_WS}\`
+          - **Executed Plan:** \`destroy.tfplan\` (reviewed & approved via \`development-infra-destroy\` environment)
+          - **Result:** Infrastructure destroyed cleanly.
+          - **Preserved:** Terraform remote state bucket (\`${STATE_BUCKET}\`) and state object (\`${STATE_KEY}\`).
+          EOF
