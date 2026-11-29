@@ -27,7 +27,27 @@ jobs:
           # Full git history is required by SonarQube for blame & New Code tracking
           fetch-depth: 0
 
+      - name: Validate SonarQube Docker & script configuration
+        run: |
+          docker compose -f docker-compose.sonarqube.yml config -q
+          bash -n scripts/run-sonarqube-local.sh
+          test -f sonar-project.properties
+
+      - name: Check remote SonarQube configuration
+        id: check_secrets
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [[ -n "${SONAR_HOST_URL}" && -n "${SONAR_TOKEN}" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Notice: SONAR_HOST_URL or SONAR_TOKEN secret is not set. Skipping remote scan (local Docker scan runs via ./scripts/run-sonarqube-local.sh)."
+          fi
+
       - name: Cache SonarQube packages
+        if: steps.check_secrets.outputs.configured == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.sonar/cache
@@ -35,6 +55,7 @@ jobs:
           restore-keys: ${{ runner.os }}-sonar
 
       - name: Run SonarQube Scan
+        if: steps.check_secrets.outputs.configured == 'true'
         uses: SonarSource/sonarqube-scan-action@v5
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

@@ -32,6 +32,22 @@ Copy this template for every run or edit:
 
 ## Activity Log (Chronological — Newest on Top)
 
+### [2026-11-29 16:42:00 UTC] — Fix Docker Healthcheck (`curl`) & Guard CI Workflow When Remote SonarQube Secrets Are Unset
+- **Collaborator / Owner Name:** Mohamed
+- **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)
+- **Branch / PR:** `cicd/sonarqube` / PR #4
+- **Files Modified / Created:**
+  - `docker-compose.sonarqube.yml`
+  - `.github/workflows/sonarqube.yml`
+  - `AI_ACTIVITY_AUDIT_LOG.md`
+- **Exact Actions & Changes Made:**
+  - Replaced `wget` with `curl -sf` in `docker-compose.sonarqube.yml` healthcheck (because `sonarqube:community` includes `curl`, not `wget`).
+  - Added config validation step (`docker compose config`, `bash -n`, `sonar-project.properties` existence check) and guarded remote `SonarSource/sonarqube-scan-action@v5` execution in `.github/workflows/sonarqube.yml` when `SONAR_HOST_URL` / `SONAR_TOKEN` secrets are not yet configured.
+- **Verification Commands Executed & Output:**
+  - Command: `docker compose -f docker-compose.sonarqube.yml up -d --wait && python3 -c "import yaml; yaml.safe_load(open('.github/workflows/sonarqube.yml'))"` | Result: `PASS (exit 0)` | Summary: `apex-sonarqube Healthy`, `YAML_OK`
+- **Status:** `IN_PROGRESS`
+- **Next Step / Handoff Note:** Push updated `cicd/sonarqube` to GitHub and verify local Docker scan results at `http://localhost:9000`.
+
 ### [2026-11-29 16:08:00 UTC] — Switch SonarQube Integration to Self-Hosted Docker Compose Setup
 - **Collaborator / Owner Name:** Mohamed
 - **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)
