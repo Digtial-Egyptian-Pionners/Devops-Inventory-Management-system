@@ -32,6 +32,31 @@ Copy this template for every run or edit:
 
 ## Activity Log (Chronological — Newest on Top)
 
+### [2026-11-29 18:36:00 UTC] — Implemented CI/CD Deploy & Destroy Pipelines and App Trigger Workflow
+- **Collaborator / Owner Name:** Mohamed
+- **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)
+- **Branch / PR:** `cicd/deploy-destroy-pipelines` / Pending PR
+- **Files Modified / Created:**
+  - `.github/workflows/deploy.yml`
+  - `.github/workflows/destroy.yml`
+  - `terraform/modules/lambda_apigw/main.tf`
+  - `docs/CICD_OIDC_AND_ENVIRONMENTS.md`
+  - `handoffs/mohamed/cicd-pipelines/app-repo/.github/workflows/trigger-deployment.yml`
+  - `handoffs/mohamed/cicd-pipelines/HANDOFF_REPORT.md`
+  - `DEVOPS_COLLABORATION.md`, `AI_ACTIVITY_AUDIT_LOG.md`
+- **Exact Actions & Changes Made:**
+  - Inspected both the DevOps repository (`terraform/`, `helm/`, `ansible/`, `handoffs/`) and the Application repository (`pom.xml`, `services/inventory-service`, `services/notification-service`, `docker/notification-bridge`, `frontend/`).
+  - Claimed the CI/CD task in `DEVOPS_COLLABORATION.md` and created feature branch `cicd/deploy-destroy-pipelines` from `origin/main` (`37b979f`).
+  - Added `lifecycle { ignore_changes = [filename, source_code_hash] }` to `aws_lambda_function.notification` in `terraform/modules/lambda_apigw/main.tf` so CI/CD `update-function-code` deployments remain compatible with Terraform.
+  - Created `.github/workflows/deploy.yml` (`repository_dispatch: application-main-push`) covering payload validation, exact-SHA checkout, Maven build & tests, `NotificationBridgeServer` bridge class compilation, Lambda `.zip` packaging/validation, frontend `npm ci` + Vitest + Vite build, AWS OIDC authentication (`eu-west-3`), immutable commit-SHA ECR Docker push, code-only Lambda update, private S3 sync + CloudFront invalidation, GitOps PR update to `helm/environments/development/values.yaml` + ArgoCD sync + K8s rollout verification via Bastion, live health checks, and deployment summary.
+  - Created `.github/workflows/destroy.yml` (`workflow_dispatch` only) with Scope A (`kubernetes-application` allowlisted Helm/K8s app removal in `inventory-dev`) and Scope B (`full-infrastructure` gated on exact confirmation `DESTROY APEX INVENTORY DEV`, active remote S3 backend + locking verification, reviewed destroy plan artifact, and protected GitHub Environment approval).
+  - Created Application repository trigger workflow (`handoffs/mohamed/cicd-pipelines/app-repo/.github/workflows/trigger-deployment.yml`) and documented OIDC/IAM/GitHub Environments/remote-state setup in `docs/CICD_OIDC_AND_ENVIRONMENTS.md`.
+- **Verification Commands Executed & Output:**
+  - Command: `git diff --check` | Result: `PASS (exit 0)` | Summary: Zero whitespace or conflict marker errors.
+  - Command: PowerShell workflow/trigger/heredoc/secret-hygiene/backend-guard checks | Result: `PASS (exit 0)` | Summary: Verified triggers, tab-free UTF-8 YAML, heredoc indentation alignment, absence of hardcoded credentials, Lambda `ignore_changes` block, and Scope B blocking behavior when `terraform/backend.tf` is absent.
+- **Status:** `COMPLETED`
+- **Next Step / Handoff Note:** Push `cicd/deploy-destroy-pipelines` for PR review, add `trigger-deployment.yml` to the Application Repository, configure AWS OIDC roles & GitHub Environments per `docs/CICD_OIDC_AND_ENVIRONMENTS.md`, and configure `terraform/backend.tf` before enabling Scope B full infrastructure destroy.
+
 ### [2026-11-29 14:30:00 UTC] — Live AWS Cloud Deployment, End-to-End Verification & Free-Tier Tuning
 - **Collaborator / Owner Name:** Ali Mohamed
 - **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen & Claude Sonnet 4.6)

@@ -68,6 +68,15 @@ resource "aws_lambda_function" "notification" {
     Name        = "${var.project_name}-${var.environment}-notification-handler"
     Environment = var.environment
   }
+
+  # CI/CD deploys the real Java 21 Lambda zip via `aws lambda update-function-code`;
+  # ignore placeholder archive drift so Terraform does not overwrite live deployments.
+  lifecycle {
+    ignore_changes = [
+      filename,
+      source_code_hash,
+    ]
+  }
 }
 
 resource "aws_apigatewayv2_api" "notification" {
