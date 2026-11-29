@@ -32,6 +32,25 @@ Copy this template for every run or edit:
 
 ## Activity Log (Chronological — Newest on Top)
 
+### [2026-11-29 16:03:00 UTC] — Add SonarCloud SAST & IaC Analysis Configuration and GitHub Actions Workflow
+- **Collaborator / Owner Name:** Mohamed
+- **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)
+- **Branch / PR:** `cicd/sonarqube` / Pending push & PR
+- **Files Modified / Created:**
+  - `sonar-project.properties`
+  - `.github/workflows/sonarqube.yml`
+  - `DEVOPS_COLLABORATION.md`
+  - `AI_ACTIVITY_AUDIT_LOG.md`
+- **Exact Actions & Changes Made:**
+  - Created feature branch `cicd/sonarqube` from `main` per repository branching rules.
+  - Added `sonar-project.properties` targeting `terraform`, `ansible`, `helm`, and `scripts` with Quality Gate wait enabled (`sonar.qualitygate.wait=true`) and exclusions for `.terraform/**`, `*.tfstate*`, and `handoffs/**`.
+  - Added `.github/workflows/sonarqube.yml` using `actions/checkout@v4` (`fetch-depth: 0`), `actions/cache@v4`, and `SonarSource/sonarqube-scan-action@v5` reading `SONAR_TOKEN` and `GITHUB_TOKEN` from GitHub Secrets (no hardcoded secrets).
+  - Updated `DEVOPS_COLLABORATION.md` task claim board and logged activity in `AI_ACTIVITY_AUDIT_LOG.md`.
+- **Verification Commands Executed & Output:**
+  - Command: `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/sonarqube.yml'))" && echo "YAML_OK"` | Result: `PASS (exit 0)` | Summary: `YAML_OK`
+- **Status:** `IN_PROGRESS`
+- **Next Step / Handoff Note:** Configure `SONAR_TOKEN` in GitHub Repository Secrets, verify `sonar.organization` and `sonar.projectKey` in `sonar-project.properties` against SonarCloud, push `cicd/sonarqube`, and verify the GitHub Actions run passes the Quality Gate.
+
 ### [2026-11-29 14:30:00 UTC] — Live AWS Cloud Deployment, End-to-End Verification & Free-Tier Tuning
 - **Collaborator / Owner Name:** Ali Mohamed
 - **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen & Claude Sonnet 4.6)
