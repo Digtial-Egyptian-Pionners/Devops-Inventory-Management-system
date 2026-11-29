@@ -57,6 +57,64 @@ Copy this template for every run or edit:
 - **Status:** `COMPLETED`
 - **Next Step / Handoff Note:** Push `cicd/deploy-destroy-pipelines` for PR review, add `trigger-deployment.yml` to the Application Repository, configure AWS OIDC roles & GitHub Environments per `docs/CICD_OIDC_AND_ENVIRONMENTS.md`, and configure `terraform/backend.tf` before enabling Scope B full infrastructure destroy.
 
+### [2026-11-29 16:42:00 UTC] — Fix Docker Healthcheck (`curl`) & Guard CI Workflow When Remote SonarQube Secrets Are Unset
+- **Collaborator / Owner Name:** Mohamed
+- **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)
+- **Branch / PR:** `cicd/sonarqube` / PR #4
+- **Files Modified / Created:**
+  - `docker-compose.sonarqube.yml`
+  - `.github/workflows/sonarqube.yml`
+  - `AI_ACTIVITY_AUDIT_LOG.md`
+- **Exact Actions & Changes Made:**
+  - Replaced `wget` with `curl -sf` in `docker-compose.sonarqube.yml` healthcheck (because `sonarqube:community` includes `curl`, not `wget`).
+  - Added config validation step (`docker compose config`, `bash -n`, `sonar-project.properties` existence check) and guarded remote `SonarSource/sonarqube-scan-action@v5` execution in `.github/workflows/sonarqube.yml` when `SONAR_HOST_URL` / `SONAR_TOKEN` secrets are not yet configured.
+- **Verification Commands Executed & Output:**
+  - Command: `docker compose -f docker-compose.sonarqube.yml up -d --wait && python3 -c "import yaml; yaml.safe_load(open('.github/workflows/sonarqube.yml'))"` | Result: `PASS (exit 0)` | Summary: `apex-sonarqube Healthy`, `YAML_OK`
+- **Status:** `IN_PROGRESS`
+- **Next Step / Handoff Note:** Push updated `cicd/sonarqube` to GitHub and verify local Docker scan results at `http://localhost:9000`.
+
+### [2026-11-29 16:08:00 UTC] — Switch SonarQube Integration to Self-Hosted Docker Compose Setup
+- **Collaborator / Owner Name:** Mohamed
+- **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)
+- **Branch / PR:** `cicd/sonarqube` / Pending push & PR
+- **Files Modified / Created:**
+  - `docker-compose.sonarqube.yml`
+  - `scripts/run-sonarqube-local.sh`
+  - `sonar-project.properties`
+  - `.github/workflows/sonarqube.yml`
+  - `.gitignore`
+  - `DEVOPS_COLLABORATION.md`
+  - `AI_ACTIVITY_AUDIT_LOG.md`
+- **Exact Actions & Changes Made:**
+  - Added `docker-compose.sonarqube.yml` with `postgres:16-alpine`, `sonarqube:community` (port `9000`), and profiled `sonarsource/sonar-scanner-cli:latest` service with healthchecks and persistent volumes.
+  - Updated `sonar-project.properties` for self-hosted SonarQube (`sonar.projectKey=apex-inventory-devops`, removed SonarCloud `sonar.organization`).
+  - Updated `.github/workflows/sonarqube.yml` to support self-hosted SonarQube via `SONAR_HOST_URL` and `SONAR_TOKEN` secrets.
+  - Added executable helper `scripts/run-sonarqube-local.sh` and added `.scannerwork/` to `.gitignore`.
+  - Updated `DEVOPS_COLLABORATION.md` and `AI_ACTIVITY_AUDIT_LOG.md`.
+- **Verification Commands Executed & Output:**
+  - Command: `docker compose -f docker-compose.sonarqube.yml config -q && bash -n scripts/run-sonarqube-local.sh && python3 -c "import yaml; yaml.safe_load(open('.github/workflows/sonarqube.yml'))"` | Result: `PASS (exit 0)` | Summary: `COMPOSE_OK`, `BASH_OK`, `YAML_OK`
+- **Status:** `IN_PROGRESS`
+- **Next Step / Handoff Note:** Run `docker compose -f docker-compose.sonarqube.yml up -d`, create project & token at `http://localhost:9000`, and run `SONAR_TOKEN=<token> ./scripts/run-sonarqube-local.sh` to verify scan results locally.
+
+### [2026-11-29 16:03:00 UTC] — Add SonarCloud SAST & IaC Analysis Configuration and GitHub Actions Workflow
+- **Collaborator / Owner Name:** Mohamed
+- **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)
+- **Branch / PR:** `cicd/sonarqube` / Pending push & PR
+- **Files Modified / Created:**
+  - `sonar-project.properties`
+  - `.github/workflows/sonarqube.yml`
+  - `DEVOPS_COLLABORATION.md`
+  - `AI_ACTIVITY_AUDIT_LOG.md`
+- **Exact Actions & Changes Made:**
+  - Created feature branch `cicd/sonarqube` from `main` per repository branching rules.
+  - Added `sonar-project.properties` targeting `terraform`, `ansible`, `helm`, and `scripts` with Quality Gate wait enabled (`sonar.qualitygate.wait=true`) and exclusions for `.terraform/**`, `*.tfstate*`, and `handoffs/**`.
+  - Added `.github/workflows/sonarqube.yml` using `actions/checkout@v4` (`fetch-depth: 0`), `actions/cache@v4`, and `SonarSource/sonarqube-scan-action@v5` reading `SONAR_TOKEN` and `GITHUB_TOKEN` from GitHub Secrets (no hardcoded secrets).
+  - Updated `DEVOPS_COLLABORATION.md` task claim board and logged activity in `AI_ACTIVITY_AUDIT_LOG.md`.
+- **Verification Commands Executed & Output:**
+  - Command: `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/sonarqube.yml'))" && echo "YAML_OK"` | Result: `PASS (exit 0)` | Summary: `YAML_OK`
+- **Status:** `IN_PROGRESS`
+- **Next Step / Handoff Note:** Configure `SONAR_TOKEN` in GitHub Repository Secrets, verify `sonar.organization` and `sonar.projectKey` in `sonar-project.properties` against SonarCloud, push `cicd/sonarqube`, and verify the GitHub Actions run passes the Quality Gate.
+
 ### [2026-11-29 14:30:00 UTC] — Live AWS Cloud Deployment, End-to-End Verification & Free-Tier Tuning
 - **Collaborator / Owner Name:** Ali Mohamed
 - **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen & Claude Sonnet 4.6)
