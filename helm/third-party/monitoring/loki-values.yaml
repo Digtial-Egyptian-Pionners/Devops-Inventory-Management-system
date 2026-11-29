@@ -1,0 +1,80 @@
+# ============================================================================
+# Grafana Loki Helm Values (SingleBinary, Free-Tier Friendly)
+# ============================================================================
+# Install:
+#   helm upgrade --install loki grafana/loki \
+#     --namespace monitoring --create-namespace \
+#     -f helm/third-party/monitoring/loki-values.yaml
+# ============================================================================
+
+deploymentMode: SingleBinary
+
+loki:
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  storage:
+    type: filesystem
+  schemaConfig:
+    configs:
+      - from: "2024-01-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: index_
+          period: 24h
+  limits_config:
+    retention_period: 72h
+
+singleBinary:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  persistence:
+    enabled: false
+  extraVolumes:
+    - name: var-loki
+      emptyDir: {}
+  extraVolumeMounts:
+    - name: var-loki
+      mountPath: /var/loki
+
+# Disable distributed & cache components to fit t3.small Free-Tier nodes
+gateway:
+  enabled: false
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+minio:
+  enabled: false
+backend:
+  replicas: 0
+read:
+  replicas: 0
+write:
+  replicas: 0
+ingester:
+  replicas: 0
+querier:
+  replicas: 0
+queryFrontend:
+  replicas: 0
+queryScheduler:
+  replicas: 0
+distributor:
+  replicas: 0
+compactor:
+  replicas: 0
+indexGateway:
+  replicas: 0
+bloomCompactor:
+  replicas: 0
+bloomGateway:
+  replicas: 0

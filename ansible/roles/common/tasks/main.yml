@@ -15,6 +15,7 @@
       - software-properties-common
       - chrony
       - jq
+      - conntrack
     state: present
 
 - name: Ensure chrony NTP service is enabled and running

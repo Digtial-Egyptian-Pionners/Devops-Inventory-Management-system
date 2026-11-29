@@ -1,0 +1,31 @@
+# ============================================================================
+# ingress-nginx Helm Values
+# ============================================================================
+# Exposes NGINX Ingress on NodePort 30080 (HTTP) and 30443 (HTTPS) to match
+# the Terraform AWS ALB target group and k8s_nodes security group rules.
+#
+# Install:
+#   helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+#     -n ingress-nginx --create-namespace \
+#     -f helm/third-party/nginx-ingress-values.yaml
+# ============================================================================
+
+controller:
+  service:
+    type: NodePort
+    nodePorts:
+      http: 30080
+      https: 30443
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 300m
+      memory: 256Mi
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+      additionalLabels:
+        release: kube-prometheus-stack

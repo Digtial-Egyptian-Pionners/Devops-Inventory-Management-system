@@ -1,0 +1,19 @@
+# ============================================================================
+# Apex Inventory Service — Development Overrides
+# ============================================================================
+# Only values that differ from helm/charts/inventory-service/values.yaml.
+# Pass credentials via --set secret.dbUser=... --set secret.dbPassword=...
+# or set secret.existingSecret to a pre-created Kubernetes Secret.
+# ============================================================================
+
+image:
+  repository: "118167167446.dkr.ecr.eu-west-3.amazonaws.com/apex-inventory-dev-inventory-service"
+  tag: "v1"
+  pullPolicy: Always
+
+config:
+  springProfilesActive: "dev"
+  dbHost: "apex-inventory-dev-postgres.c54ssi8ag995.eu-west-3.rds.amazonaws.com"
+  awsRegion: "eu-west-3"
+  jwtIssuer: "https://dmvy7rapltppy.cloudfront.net"
+  notificationLambdaFunction: "apex-inventory-dev-notification-handler"

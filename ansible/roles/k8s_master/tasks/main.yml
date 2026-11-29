@@ -33,6 +33,16 @@
   register: k8s_master_flannel_apply
   changed_when: "'created' in k8s_master_flannel_apply.stdout or 'configured' in k8s_master_flannel_apply.stdout"
 
+- name: Allow workload scheduling on control-plane node (Free-Tier Option A)
+  become: true
+  become_user: ubuntu
+  ansible.builtin.command: kubectl taint nodes --all node-role.kubernetes.io/control-plane-
+  register: k8s_master_untaint
+  failed_when:
+    - k8s_master_untaint.rc != 0
+    - "'not found' not in k8s_master_untaint.stderr"
+  changed_when: "'untainted' in k8s_master_untaint.stdout"
+
 - name: Generate kubeadm join command for worker nodes
   ansible.builtin.command: kubeadm token create --print-join-command
   register: k8s_master_kubeadm_join_cmd

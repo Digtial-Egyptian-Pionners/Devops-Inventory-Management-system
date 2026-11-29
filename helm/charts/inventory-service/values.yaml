@@ -1,0 +1,145 @@
+# ============================================================================
+# Apex Inventory Service — Base Helm Values
+# ============================================================================
+# Environment overrides live in helm/environments/<env>/values.yaml.
+# ============================================================================
+
+replicaCount: 1
+
+image:
+  # Replace with ECR URL from: terraform output ecr_repository_url
+  repository: "PLACEHOLDER_ECR_REPO_URL"
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 8080
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+  hosts:
+    - host: ""
+      paths:
+        - path: /api/v1(/|$)(.*)
+          pathType: ImplementationSpecific
+  tls: []
+
+containerPort: 8080
+
+livenessProbe:
+  httpGet:
+    path: /.well-known/openid-configuration
+    port: http
+  initialDelaySeconds: 60
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /.well-known/openid-configuration
+    port: http
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+startupProbe:
+  httpGet:
+    path: /.well-known/openid-configuration
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 30
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+config:
+  springProfilesActive: "dev"
+  serverPort: "8080"
+  # Replace with RDS address from: terraform output rds_address
+  dbHost: "PLACEHOLDER_RDS_HOST"
+  dbPort: "5432"
+  dbName: "inventory_db"
+  dbSchema: "public"
+  javaOpts: "-Xms128m -Xmx384m"
+  awsRegion: "eu-west-3"
+  jwtIssuer: "https://apex-inventory.local"
+  jwtAudience: "apex-inventory-api"
+  outboxEnabled: "true"
+  notificationLambdaFunction: "apex-inventory-dev-notification-handler"
+  extraEnv: {}
+
+secret:
+  # Set existingSecret to a pre-created K8s Secret (e.g. synced from AWS Secrets Manager)
+  # to skip creating a Secret resource from this chart.
+  existingSecret: ""
+  # When existingSecret is empty, supply credentials via --set at deploy time.
+  dbUser: ""
+  dbPassword: ""
+  jwtPrivateKeyBase64: ""
+  jwtPublicKeyBase64: ""
+
+extraVolumes:
+  - name: tmp-dir
+    emptyDir: {}
+
+extraVolumeMounts:
+  - name: tmp-dir
+    mountPath: /tmp
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+serviceMonitor:
+  enabled: false
+  path: /actuator/prometheus
+  interval: 30s
+  scrapeTimeout: 10s
+  additionalLabels: {}
