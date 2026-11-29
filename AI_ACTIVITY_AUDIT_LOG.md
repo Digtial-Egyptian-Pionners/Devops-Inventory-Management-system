@@ -32,6 +32,29 @@ Copy this template for every run or edit:
 
 ## Activity Log (Chronological — Newest on Top)
 
+### [2026-11-29 16:08:00 UTC] — Switch SonarQube Integration to Self-Hosted Docker Compose Setup
+- **Collaborator / Owner Name:** Mohamed
+- **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)
+- **Branch / PR:** `cicd/sonarqube` / Pending push & PR
+- **Files Modified / Created:**
+  - `docker-compose.sonarqube.yml`
+  - `scripts/run-sonarqube-local.sh`
+  - `sonar-project.properties`
+  - `.github/workflows/sonarqube.yml`
+  - `.gitignore`
+  - `DEVOPS_COLLABORATION.md`
+  - `AI_ACTIVITY_AUDIT_LOG.md`
+- **Exact Actions & Changes Made:**
+  - Added `docker-compose.sonarqube.yml` with `postgres:16-alpine`, `sonarqube:community` (port `9000`), and profiled `sonarsource/sonar-scanner-cli:latest` service with healthchecks and persistent volumes.
+  - Updated `sonar-project.properties` for self-hosted SonarQube (`sonar.projectKey=apex-inventory-devops`, removed SonarCloud `sonar.organization`).
+  - Updated `.github/workflows/sonarqube.yml` to support self-hosted SonarQube via `SONAR_HOST_URL` and `SONAR_TOKEN` secrets.
+  - Added executable helper `scripts/run-sonarqube-local.sh` and added `.scannerwork/` to `.gitignore`.
+  - Updated `DEVOPS_COLLABORATION.md` and `AI_ACTIVITY_AUDIT_LOG.md`.
+- **Verification Commands Executed & Output:**
+  - Command: `docker compose -f docker-compose.sonarqube.yml config -q && bash -n scripts/run-sonarqube-local.sh && python3 -c "import yaml; yaml.safe_load(open('.github/workflows/sonarqube.yml'))"` | Result: `PASS (exit 0)` | Summary: `COMPOSE_OK`, `BASH_OK`, `YAML_OK`
+- **Status:** `IN_PROGRESS`
+- **Next Step / Handoff Note:** Run `docker compose -f docker-compose.sonarqube.yml up -d`, create project & token at `http://localhost:9000`, and run `SONAR_TOKEN=<token> ./scripts/run-sonarqube-local.sh` to verify scan results locally.
+
 ### [2026-11-29 16:03:00 UTC] — Add SonarCloud SAST & IaC Analysis Configuration and GitHub Actions Workflow
 - **Collaborator / Owner Name:** Mohamed
 - **AI Agent / Model Used:** Antigravity (Gemini 4 Hydrogen)

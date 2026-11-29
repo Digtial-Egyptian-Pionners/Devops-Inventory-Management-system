@@ -25,3 +25,6 @@ crash.*.log
 *.iml
 .DS_Store
 Thumbs.db
+
+# SonarQube local scanner cache
+.scannerwork/
